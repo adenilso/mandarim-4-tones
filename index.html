@@ -209,6 +209,9 @@
   .audio-controls {display:flex;flex-wrap:wrap;gap:6px;margin-top:13px}
   .audio-controls .v-btn {text-transform:none!important;letter-spacing:normal!important;min-width:0;font-size:12px}
   .audio-note {font-size:11px;color:var(--subtle);line-height:1.4;margin-top:5px}
+  .audio-clue .audio-controls {justify-content:center}
+  .audio-clue .audio-controls .v-btn {font-size:14px}
+  .audio-error {color:var(--red);font-weight:600;max-width:480px}
   .tone-chip {font-variant-numeric:tabular-nums;letter-spacing:1px;font-weight:700}
   @media(max-width:600px){.tone-filter-grid{gap:5px}.tone-filter-grid .filter-select{font-size:12px;min-height:44px}.tone-tile .hanzi{font-size:25px}.tone-tile .syllable{font-size:13px}.answer-tile .tone-row{margin-top:12px}.tone-note{font-size:11px}}
 </style>
@@ -314,9 +317,17 @@
                 <span class="tone-number">{{ toneMarks[tone] }}</span>
               </div>
             </div>
+            <div v-else-if="promptField === 'audio'" class="clue audio-clue">
+              <div class="audio-controls" aria-label="Ouvir a expressão">
+                <v-btn id="audio-clue-normal" color="primary" depressed @click="playAudio(1)">▶ Ouvir</v-btn>
+                <v-btn id="audio-clue-slow" outlined color="primary" @click="playAudio(0.75)">▶ Lento (0,75×)</v-btn>
+                <v-btn v-if="audioPlaying" text color="primary" @click="stopAudio()">Parar</v-btn>
+              </div>
+              <p v-if="audioError" class="audio-note audio-error" role="alert">{{ audioError }}</p>
+            </div>
             <div v-else id="clue" class="clue" :class="['clue-' + promptField, {hanzi: promptField === 'hanzi'}]"
               :lang="promptField === 'hanzi' ? 'zh-Hans' : (promptField.startsWith('pinyin') ? 'zh-Latn' : 'pt-BR')">{{ currentCard.word[promptField] }}</div>
-            <p class="instruction">{{ promptField === 'tons' ? 'Lembre uma expressão que pratique estes quatro tons. Compare com o exemplo da lista.' : 'Tente pronunciar a expressão e lembrar a sequência de tons e o significado.' }}</p>
+            <p class="instruction">{{ promptField === 'audio' ? 'Ouça a expressão e tente identificar os tons, a pronúncia e o significado.' : promptField === 'tons' ? 'Lembre uma expressão que pratique estes quatro tons. Compare com o exemplo da lista.' : 'Tente pronunciar a expressão e lembrar a sequência de tons e o significado.' }}</p>
           </section>
           <section v-else class="reveal" aria-live="polite" aria-label="Resposta">
           <h2 class="reveal-title">Resposta</h2>
@@ -341,11 +352,13 @@
                 </div>
                 <p class="tone-label">Tons lexicais (pinyin de dicionário).</p>
                 <div v-if="currentCard.word.tons.includes('33')" class="tone-note">Há terceiros tons consecutivos. Na fala natural, o primeiro de dois terceiros tons próximos costuma mudar para o segundo tom. Em sequências mais longas, o agrupamento e o ritmo determinam as mudanças.</div>
-                <div class="audio-controls" aria-label="Pronúncia em serviço externo">
-                  <v-btn id="audio-google" small outlined color="primary" :href="audioLinks.google" target="_blank" rel="noopener noreferrer">Google Tradutor ↗</v-btn>
-                  <v-btn id="audio-microsoft" small outlined color="primary" :href="audioLinks.microsoft" target="_blank" rel="noopener noreferrer">Microsoft Translator ↗</v-btn>
+                <div class="audio-controls" aria-label="Pronúncia da expressão">
+                  <v-btn id="audio-normal" small depressed color="primary" @click="playAudio(1)">▶ Ouvir</v-btn>
+                  <v-btn id="audio-slow" small outlined color="primary" @click="playAudio(0.75)">▶ Lento (0,75×)</v-btn>
+                  <v-btn v-if="audioPlaying" small text color="primary" @click="stopAudio()">Parar</v-btn>
                 </div>
-                <p class="audio-note">Os links abrem a expressão em uma nova aba. Clique no alto-falante do texto chinês. No Google, a velocidade pode ser ajustada nas configurações.</p>
+                <p v-if="audioError" class="audio-note audio-error" role="alert">{{ audioError }}</p>
+                <p v-else class="audio-note">Áudio gerado por síntese de voz. Os tons ouvidos podem mudar na fala natural.</p>
               </div>
               <div class="word-history">
                 <div class="word-history-title">Histórico de estudo</div>
@@ -566,6 +579,8 @@ function saveFilter(f){try{localStorage.setItem(filterKey,JSON.stringify(f));}ca
 function initGame(vuetify){
   const historyStore=createHistoryStore();
   const saved=readFilter();
+  // Player outside Vue's reactive data; one MP3 per combination.
+  let audioPlayer=null, audioSequence=0;
   return new Vue({
     el:'#app',vuetify,
     data:{
@@ -573,8 +588,8 @@ function initGame(vuetify){
       activeFilter:saved,totalCards:0,deck:[],currentIndex:0,
       scores:{forgot:0,partial:0,remember:0},wordHistory:historyStore.initial,historyMode:historyStore.getMode(),
       rating:null,revealed:false,ratingLabels:{forgot:'Não lembro',partial:'Lembro parcialmente',remember:'Lembro'},
-      fields:[{key:'hanzi',label:'Hanzi'},{key:'pinyin',label:'Pinyin'},{key:'pinyin_plain',label:'Pinyin sem tons'},{key:'portuguese',label:'Português'},{key:'tons',label:'Sequência de tons'}],
-      enabledFields:['hanzi','pinyin_plain'],promptField:'hanzi',debugMode:false,confirmReset:false
+      fields:[{key:'hanzi',label:'Hanzi'},{key:'pinyin',label:'Pinyin'},{key:'pinyin_plain',label:'Pinyin sem tons'},{key:'portuguese',label:'Português'},{key:'tons',label:'Sequência de tons'},{key:'audio',label:'Áudio'}],
+      enabledFields:['hanzi','pinyin_plain'],promptField:'hanzi',debugMode:false,confirmReset:false,audioPlaying:false,audioError:''
     },
     computed:{
       draftFilter(){return {kind:this.draftKind,tones:[...this.draftTones]};},
@@ -585,14 +600,7 @@ function initGame(vuetify){
         return kind+(f.tones.some(Boolean)?' · '+f.tones.map(t=>t||'＊').join(''):' · Todos os tons');
       },
       currentCard(){return this.deck[this.currentIndex]||null;},
-      audioLinks(){
-        if(!this.currentCard)return {google:null,microsoft:null};
-        const text=encodeURIComponent(this.currentCard.word.hanzi);
-        return {
-          google:'https://translate.google.com/?sl=zh-CN&tl=pt&text='+text+'&op=translate',
-          microsoft:'https://www.bing.com/translator?from=zh-Hans&to=pt&text='+text
-        };
-      },
+      audioSrc(){return this.currentCard?'./audio/'+this.currentCard.id+'.mp3':null;},
       complete(){return this.currentIndex>=this.deck.length;},
       studied(){return this.scores.forgot+this.scores.partial+this.scores.remember;},
       progressSegments(){return HISTORY_GRADES.map(key=>({key,label:this.ratingLabels[key],count:this.scores[key],percent:this.totalCards?100*this.scores[key]/this.totalCards:0}));},
@@ -601,9 +609,40 @@ function initGame(vuetify){
       wordStats(){return this.statsFor(this.currentCard&&this.currentCard.historyKey);}
     },
     created(){this.startSession();},
+    beforeDestroy(){this.stopAudio();},
     methods:{
+      stopAudio(){
+        audioSequence++;
+        if(audioPlayer){
+          try{audioPlayer.pause();audioPlayer.currentTime=0;}catch(e){}
+          audioPlayer=null;
+        }
+        this.audioPlaying=false;this.audioError='';
+      },
+      async playAudio(rate=1){
+        if(!this.audioSrc||this.complete)return;
+        this.stopAudio();
+        const token=audioSequence;
+        const path=this.audioSrc;
+        const fail=(error)=>{
+          if(token!==audioSequence)return;
+          this.audioPlaying=false;
+          this.audioError=error&&error.name==='NotAllowedError'
+            ? 'O navegador bloqueou a reprodução. Toque novamente em Ouvir.'
+            : 'Não foi possível reproduzir o MP3. Gere o arquivo '+path+' com gerar_audio_4_tons.py.';
+        };
+        try{
+          const player=new Audio(path);audioPlayer=player;
+          player.playbackRate=rate===0.75?0.75:1;
+          player.preservesPitch=true;
+          player.onended=()=>{if(token===audioSequence)this.audioPlaying=false;};
+          player.onerror=()=>fail(null);
+          this.audioPlaying=true;
+          await player.play();
+        }catch(error){fail(error);}
+      },
       statsFor(key){const [forgot,partial,remember]=this.wordHistory[key]||[0,0,0];return {forgot,partial,remember,total:forgot+partial+remember};},
-      chooseField(){const choices=this.enabledFields.length?this.enabledFields:['hanzi'];this.promptField=choices[Math.floor(Math.random()*choices.length)];},
+      chooseField(){this.stopAudio();const choices=this.enabledFields.length?this.enabledFields:['hanzi'];this.promptField=choices[Math.floor(Math.random()*choices.length)];},
       startSession(){
         const f=this.draftFilter,selected=cards.filter(c=>matches(c,f));
         if(!selected.length){this.confirmReset=false;return;}
@@ -639,6 +678,7 @@ function initGame(vuetify){
       },
       nextCard(){
         if(!this.rating||this.complete)return;
+        this.stopAudio();
         this.currentIndex++;this.rating=null;this.revealed=false;this.chooseField();
       }
     }
